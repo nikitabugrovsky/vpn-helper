@@ -1,5 +1,5 @@
 [Unit]
-Description=This service starts specified vpn connection using user space environment variables.
+Description=Manages Netbird VPN connection (up/down) for the current user.
 
 [Service]
 Type=oneshot
