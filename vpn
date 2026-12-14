@@ -4,11 +4,29 @@
 
 ACTION=$1
 
-NETBIRD_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/netbird"
+# base directory for vpn helper files (setup key, config file)
+NETBIRD_CONFIG_DIR="${NETBIRD_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/netbird}"
+
+# environment-specific settings (setup key location, kerberos toggle,
+# timeouts) are read from an optional config file that lives outside
+# this repo; see vpn-helper.env.example for the supported variables.
+# env vars set before the file is sourced take precedence when the file
+# uses the ${VAR:-value} form shown in the example.
+VPN_CONFIG_FILE="${VPN_CONFIG_FILE:-$NETBIRD_CONFIG_DIR/vpn-helper.env}"
+if [ -f "$VPN_CONFIG_FILE" ]; then
+	# shellcheck disable=SC1090
+	. "$VPN_CONFIG_FILE"
+fi
+
 NETBIRD_SETUP_KEY_FILE="${NETBIRD_SETUP_KEY_FILE:-$NETBIRD_CONFIG_DIR/setup.key}"
+# seconds to wait for netbird to print the SSO login URL
+NETBIRD_URL_TIMEOUT="${NETBIRD_URL_TIMEOUT:-10}"
 # seconds to wait for a pending netbird SSO flow to complete after the
 # kerberos handshake was attempted
 NETBIRD_LOGIN_TIMEOUT="${NETBIRD_LOGIN_TIMEOUT:-30}"
+# set to 1 in the config file to disable the kerberos flow completion,
+# e.g. when the SSO provider does not support SPNEGO
+VPN_DISABLE_KERBEROS="${VPN_DISABLE_KERBEROS:-0}"
 
 # returns success (0) when the netbird daemon has no valid login session
 # and would otherwise wait for an interactive SSO browser login
@@ -22,6 +40,7 @@ setup_key_available() {
 }
 
 kerberos_ticket_available() {
+    [ "$VPN_DISABLE_KERBEROS" = "1" ] && return 1
     klist -s >/dev/null 2>&1
 }
 
@@ -62,7 +81,7 @@ run_netbird_login_command() {
     # wait for netbird to print the SSO login URL
     login_url=""
     elapsed=0
-    while [ "$elapsed" -lt 10 ]; do
+    while [ "$elapsed" -lt "$NETBIRD_URL_TIMEOUT" ]; do
         login_url=$(grep -o 'https://[^[:space:]]*' "$log_file" 2>/dev/null | head -n 1)
         [ -n "$login_url" ] && break
         kill -0 "$netbird_pid" 2>/dev/null || break

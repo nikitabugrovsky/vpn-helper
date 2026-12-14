@@ -85,10 +85,11 @@ machine has been offline long enough for the SSO session to fully expire.
 
 `vpn extend` never launches a browser: when netbird prints the SSO login
 URL, the script completes the OIDC flow itself with `curl`, authenticating
-to Red Hat SSO with the local Kerberos ticket (SPNEGO). This requires a
-valid Kerberos TGT (`kinit`), which an IPA-enrolled machine normally has
-for the logged-in user. When no ticket is available the script falls back
-to the setup key, or to an interactive browser login when run from a
+to the SSO provider with the local Kerberos ticket (SPNEGO). This requires
+a valid Kerberos ticket for the logged-in user (`kinit`) and an SSO
+provider that accepts Kerberos negotiation. When no ticket is available
+(or kerberos completion is disabled in the configuration) the script falls
+back to the setup key, or to an interactive browser login when run from a
 terminal.
 
 If the session does expire despite the timer, `vpn extend` also re-registers
@@ -99,4 +100,33 @@ Check the timer state with:
 
 ```bash
 systemctl --user list-timers | grep vpn
+```
+
+Configuration
+-------------
+
+All environment-specific values live outside the repository, in an
+optional config file and/or environment variables:
+
+| Variable                 | Default                             | Description                                            |
+|--------------------------|-------------------------------------|--------------------------------------------------------|
+| `NETBIRD_CONFIG_DIR`     | `~/.config/netbird`                 | Base directory for the files below                     |
+| `VPN_CONFIG_FILE`        | `$NETBIRD_CONFIG_DIR/vpn-helper.env` | Config file sourced by the script, when present      |
+| `NETBIRD_SETUP_KEY_FILE` | `$NETBIRD_CONFIG_DIR/setup.key`     | Setup key file for unattended registration             |
+| `NETBIRD_URL_TIMEOUT`    | `10`                                | Seconds to wait for the SSO login URL to appear        |
+| `NETBIRD_LOGIN_TIMEOUT`  | `30`                                | Seconds to wait for the SSO flow to complete           |
+| `VPN_DISABLE_KERBEROS`   | `0`                                 | Set to `1` to disable the kerberos flow completion     |
+
+To customize, copy `vpn-helper.env.example` to
+`~/.config/netbird/vpn-helper.env` and adjust it. The file is plain shell
+syntax and is ignored by git (see `.gitignore`), so secrets and
+environment-specific values never end up in the repository. Environment
+variables set in the shell take precedence over the config file when the
+file uses the `${VAR:-value}` form shown in the example.
+
+The timer cadence can be changed without editing the committed unit, via
+a systemd drop-in:
+
+```bash
+systemctl --user edit vpn-extend.timer
 ```
