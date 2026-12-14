@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically refreshes the Netbird SSO session to avoid interactive SSO logins.
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+Persistent=true
+Unit=vpn-extend.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,7 @@
+[Unit]
+Description=Refreshes the Netbird SSO login session without tearing down the tunnel.
+After=vpn.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -cl "${HOME}/.local/bin/vpn extend"

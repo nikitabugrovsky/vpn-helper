@@ -4,8 +4,150 @@
 
 ACTION=$1
 
+NETBIRD_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/netbird"
+NETBIRD_SETUP_KEY_FILE="${NETBIRD_SETUP_KEY_FILE:-$NETBIRD_CONFIG_DIR/setup.key}"
+# seconds to wait for a pending netbird SSO flow to complete after the
+# kerberos handshake was attempted
+NETBIRD_LOGIN_TIMEOUT="${NETBIRD_LOGIN_TIMEOUT:-30}"
+
+# returns success (0) when the netbird daemon has no valid login session
+# and would otherwise wait for an interactive SSO browser login
+daemon_needs_login() {
+    netbird status --json 2>/dev/null |
+        grep -q '"daemonStatus": *"\(NeedsLogin\|LoginFailed\)"'
+}
+
+setup_key_available() {
+    [ -s "$NETBIRD_SETUP_KEY_FILE" ]
+}
+
+kerberos_ticket_available() {
+    klist -s >/dev/null 2>&1
+}
+
+# completes a pending netbird SSO login flow with the local kerberos
+# ticket (SPNEGO) instead of a browser. expects the login URL as $1.
+complete_sso_flow_with_kerberos() {
+    login_url=$1
+    cookie_jar=$(mktemp)
+
+    # follow the oauth proxy redirects up to the IdP challenge,
+    # collecting state cookies along the way
+    idp_url=$(curl -s -o /dev/null -c "$cookie_jar" -L --max-time 30 \
+        -w '%{url_effective}' "$login_url") || {
+        rm -f "$cookie_jar"
+        return 1
+    }
+
+    # authenticate with the kerberos ticket; the redirect chain ends
+    # at the netbird daemon callback (localhost:53000), which
+    # completes the login flow on its own
+    curl -s -o /dev/null -b "$cookie_jar" -c "$cookie_jar" -L \
+        --max-time 30 --negotiate -u : "$idp_url"
+    rc=$?
+    rm -f "$cookie_jar"
+    return $rc
+}
+
+# runs a netbird command that would wait for an interactive SSO browser
+# login, and completes its login flow unattended with kerberos when a
+# ticket is available. netbird's output is re-printed for the caller.
+# returns the netbird exit status, or 1 when the flow did not complete
+# within NETBIRD_LOGIN_TIMEOUT seconds.
+run_netbird_login_command() {
+    log_file=$(mktemp)
+    netbird "$@" --no-browser >"$log_file" 2>&1 &
+    netbird_pid=$!
+
+    # wait for netbird to print the SSO login URL
+    login_url=""
+    elapsed=0
+    while [ "$elapsed" -lt 10 ]; do
+        login_url=$(grep -o 'https://[^[:space:]]*' "$log_file" 2>/dev/null | head -n 1)
+        [ -n "$login_url" ] && break
+        kill -0 "$netbird_pid" 2>/dev/null || break
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+
+    if [ -n "$login_url" ]; then
+        if kerberos_ticket_available; then
+            complete_sso_flow_with_kerberos "$login_url"
+        else
+            # nothing can complete the flow here; let the caller fall
+            # back to a setup key or an interactive browser login
+            kill "$netbird_pid" 2>/dev/null
+            wait "$netbird_pid" 2>/dev/null
+            rm -f "$log_file"
+            return 1
+        fi
+    fi
+
+    # give the flow time to complete after the handshake
+    elapsed=0
+    while kill -0 "$netbird_pid" 2>/dev/null &&
+        [ "$elapsed" -lt "$NETBIRD_LOGIN_TIMEOUT" ]; do
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+    if kill -0 "$netbird_pid" 2>/dev/null; then
+        kill "$netbird_pid" 2>/dev/null
+        wait "$netbird_pid" 2>/dev/null
+        rm -f "$log_file"
+        return 1
+    fi
+
+    wait "$netbird_pid"
+    rc=$?
+    # re-print netbird's output via builtins; a read loop instead of
+    # cat(1) keeps the writes in this long-lived process, so journald
+    # attributes them to the unit - output from short-lived child
+    # processes often ends up unattributed and invisible in
+    # `journalctl -u <unit>`
+    while IFS= read -r line || [ -n "$line" ]; do
+        echo "$line"
+    done < "$log_file"
+    rm -f "$log_file"
+    return $rc
+}
+
 connect_to_netbird_vpn() {
+    if daemon_needs_login; then
+        if run_netbird_login_command up; then
+            return 0
+        fi
+        # unattended registration with a pre-authorized setup key,
+        # avoids the interactive SSO password prompt
+        if setup_key_available; then
+            netbird up --setup-key-file "$NETBIRD_SETUP_KEY_FILE"
+            return
+        fi
+    fi
     netbird up
+}
+
+# extends the SSO session expiry without tearing down the tunnel; the
+# SSO flow is completed unattended with the kerberos ticket, and falls
+# back to a setup key if the session expired entirely
+refresh_netbird_sso_session() {
+    if run_netbird_login_command login --extend; then
+        return 0
+    fi
+
+    # SSO session expired entirely; recover unattended with a setup
+    # key instead of waiting for an interactive browser login
+    if daemon_needs_login && setup_key_available; then
+        netbird up --setup-key-file "$NETBIRD_SETUP_KEY_FILE"
+        return
+    fi
+
+    # interactive fallback: let netbird open the browser (skipped when
+    # running from the timer, where there is no terminal to use)
+    if [ -t 1 ]; then
+        netbird login --extend
+    else
+        return 1
+    fi
 }
 
 disconnect_from_netbird_vpn() {
@@ -17,8 +159,9 @@ netbird_vpn_status() {
 }
 
 show_help_message() {
-	printf "vpn [up|down|help|status]\n"
+	printf "vpn [up|down|extend|status|help]\n"
 	printf "\tScript to bring given vpn connection up/down.\n"
+	printf "\textend\tRefresh the Netbird SSO session without tearing down the tunnel.\n"
 }
 
 main() {
@@ -28,6 +171,9 @@ main() {
 		;;
 		"down")
             disconnect_from_netbird_vpn
+		;;
+		"extend")
+            refresh_netbird_sso_session
 		;;
 		"status")
             netbird_vpn_status
